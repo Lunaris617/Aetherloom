@@ -1,6 +1,23 @@
 name: Core checks
 on: [push, pull_request]
 jobs:
+  agent:
+    strategy:
+      matrix:
+        java: ['8', '11', '17', '21', '25']
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - run: python scripts/build_agent.py
+      - run: java -javaagent:assets/aetherloom-agent.jar=selftest -version
   test:
     strategy:
       matrix:
@@ -15,12 +32,25 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - run: pip install -r server/requirements.txt httpx
+      - run: pip install -r server/requirements.txt httpx customtkinter==5.2.2 pillow==13.0.0
       - run: python -m unittest discover -s tests -v
       - if: runner.os == 'Windows'
-        run: pip install customtkinter==5.2.2 pillow==13.0.0
+        run: pip install -r requirements-desktop.txt
       - if: runner.os == 'Windows'
         run: python scripts/smoke_desktop.py
+      - if: runner.os == 'Windows'
+        name: Verify WebView2 startup, rendering and both first-close choices
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --disable-gpu
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:AETHERLOOM_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'aetherloom-native-smoke'
+          python desktop.py --smoke-test
+          python scripts/smoke_native.py
+          python scripts/smoke_close.py tray
+          python scripts/smoke_close.py exit
   docker:
     runs-on: ubuntu-latest
     env:

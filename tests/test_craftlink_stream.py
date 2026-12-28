@@ -8,8 +8,9 @@ import uuid
 from pathlib import Path
 
 
-from aetherloom.vendor.craftlink.auto_stream import (AutoManager, AutoStream, Config, Decoder, DirectPath, MemoryBudget,
+from aetherloom.vendor.craftlink.auto_stream import (AutoManager, Config, Decoder, DirectPath, MemoryBudget,
     Frame, Kind, TcpPath, HEADER)
+from aetherloom.network import PolicyStream as AutoStream
 
 
 async def socket_pair():
@@ -113,6 +114,47 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         backend[1].write(response)
         await backend[1].drain()
         self.assertEqual(await asyncio.wait_for(app[0].readexactly(len(response)), 10), response)
+
+    async def test_six_concurrent_players_share_one_host_with_mixed_paths(self):
+        host_candidates = {}
+        host = AutoManager(candidate=host_candidates.get)
+        self.managers.append(host)
+        links = []
+        for index in range(6):
+            name = f'player-{index}'
+            candidates = {}
+            player = AutoManager(candidate=candidates.get)
+            self.managers.append(player)
+            app, local = await socket_pair()
+            backend, hostlocal = await socket_pair()
+            relay_a, relay_b = await socket_pair()
+            self.writers.extend(x[1] for x in (app, local, backend, hostlocal, relay_a, relay_b))
+            sid = uuid.uuid4().hex
+            a = AutoStream(player, sid, "host", False, *local, TcpPath(*relay_a))
+            b = AutoStream(host, sid, name, True, *hostlocal, TcpPath(*relay_b))
+            self.tasks.extend([asyncio.create_task(a.run()), asyncio.create_task(b.run())])
+            links.append((app, backend, a, b))
+            if index < 3:
+                pa, pb = Peer("host", player), Peer(name, host)
+                pa.other, pb.other = pb, pa
+                candidates["host"], host_candidates[name] = pa, pb
+
+        await asyncio.gather(*(self.wait_direct(a, b) for _, _, a, b in links[:3]))
+
+        async def transfer(index, app, backend, a, b):
+            path = "direct" if index < 3 else "relay"
+            for iteration in range(8):
+                self.assertEqual((a.active, b.active), (path, path))
+                payload = bytes([index, iteration]) * (64 * 1024)
+                await self.exchange(app, backend, payload)
+            self.assertEqual((a.active, b.active), (path, path))
+
+        await asyncio.gather(*(transfer(i, *link) for i, link in enumerate(links)))
+        from aetherloom.link_health import measure_peers
+        readings = measure_peers(host.streams.values(), time.monotonic())
+        self.assertEqual(len(readings), 6)
+        for item in readings.values():
+            self.assertIsNotNone(item["latency"])
 
     async def test_relay_first_upgrade_blackhole_replay_same_sockets(self):
         app, backend, a, b, pa, pb, ca, cb = await self.pair()
@@ -229,6 +271,15 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(blocked, return_exceptions=True)
         budget.release(128)
         self.assertEqual(budget.used, 0)
+
+    async def test_outer_cancel_during_timeout_cleanup_releases_budget(self):
+        app,backend,a,b,*_=await self.pair(Config(unavailable_timeout=.3))
+        await self.exchange(app,backend,b'cleanup-race')
+        a.path_failed('relay')
+        await asyncio.wait_for(a.done.wait(),2)
+        self.tasks[0].cancel()
+        await asyncio.gather(self.tasks[0],return_exceptions=True)
+        self.assertEqual(a.manager.budget.used,0)
 
     async def test_application_timeout_detaches_without_closing_shared_carrier(self):
         app, backend, a, b, pa, pb, ca, cb = await self.pair()

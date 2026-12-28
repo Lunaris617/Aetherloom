@@ -13,5 +13,25 @@
     "client/mclink/core/traffic.py": "7b385dd4d70c908acb2fa8101035ac1c8ced6631b53c8f2173c5ee9bb5e64c88"
   },
   "changes": "Unmodified transport core; Aetherloom authentication and TLS WebSocket adapter are separate.",
-  "hash_format": "SHA-256 of UTF-8 text with LF line endings"
+  "hash_format": "SHA-256 of UTF-8 text with LF line endings",
+  "nat_diagnostics": {
+    "source_path": "client/mclink/core/stun.py",
+    "commit": "8178a3df0e73a88c41bab70574014b98b1c36ffe",
+    "original_sha256": "a4b413f6c5b2ec8dc23d6756024ae681e0025cbf97c9b5b85677d25004a55282",
+    "vendored_sha256": "a9bd772c54ce91861f17aca152069a51a1bfb1d73e7f04aa550dc8a0411c88de",
+    "patch": "Only redirect the two enum conversions and filtering constant import to a minimal nat_types adapter; wire/probe/classifier implementation unchanged."
+  },
+  "stun_responder": {
+    "source_path": "server/stun_server.py",
+    "commit": "8178a3df0e73a88c41bab70574014b98b1c36ffe",
+    "original_sha256": "4b420816b124a94e3e82ceb2aa859a736a57e12c5d2ce0ee84eb95d0cab9610d",
+    "vendored_sha256": "7dd83896a9c7c27c5958a2963c5cf3a2533fc30911c3c129b034eb7b2836b113",
+    "patch": "Redirect relay_config to local environment config; tolerate diagnostic-console logging failures. Wire/probe, limiter and alternate-origin behavior unchanged."
+  },
+  "punch": {
+    "source_path": "client/mclink/core/punch.py",
+    "commit": "7d770677e6604a69ce46589d8f9af4d41e539ba8",
+    "original_sha256": "de0b27b91c1de45d082abe9ac742ed962c929443c39a9f00d8d506036d8d2698",
+    "patch": "None. Aetherloom uses its scoped rendezvous and post-punch HMAC verification."
+  }
 }

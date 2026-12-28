@@ -28,6 +28,9 @@ class Pair:
     punch_keys: dict = field(default_factory=lambda: {s:secrets.token_urlsafe(32) for s in ('host','player')})
     shared: str = field(default_factory=lambda:secrets.token_hex(32))
     mode: str = 'AUTO'
+    reports: dict = field(default_factory=dict)
+    revoked: bool = False
+    identity: dict | None = None
 
 
 class Relay:
@@ -48,12 +51,30 @@ class Relay:
         for sid,p in list(self.pairs.items()):
             if not p.ends and time.monotonic()-p.touched>45:self.pairs.pop(sid,None)
 
+    def occupied_rooms(self, now):
+        occupied = set()
+        for pair in self.pairs.copy().values():
+            if pair.channel != 'data' or pair.revoked:
+                continue
+            reports = pair.reports.copy()
+            host = reports.get(pair.host, {})
+            player = reports.get(pair.player, {})
+            paths = host.get('active_path'), player.get('active_path')
+            if now - min(host.get('time', 0), player.get('time', 0)) > 12:
+                continue
+            if paths == ('direct', 'direct') or (
+                all(path in ('relay', 'direct') for path in paths)
+                and 'host' in pair.ends and 'player' in pair.ends
+            ):
+                occupied.add((pair.room, pair.epoch))
+        return occupied
+
     def rename(self,old,new):
         for pair in self.pairs.values():
             if pair.host==old:pair.host=new
             if pair.player==old:pair.player=new
 
-    def create(self,room,actor):
+    def create(self,room,actor,identity=None):
         self.collect();r=self.room(room)
         if r['state']!='ready':raise HTTPException(409,'Host世界和网络尚未就绪')
         if actor==r['host']:raise HTTPException(409,'Host不能加入自己的联机通道')
@@ -62,16 +83,42 @@ class Relay:
         with self.store.connect() as c:
             settings=c.execute('SELECT mode FROM room_settings WHERE room=?',(room,)).fetchone()
         mode=settings['mode'] if settings and settings['mode'] else 'AUTO'
+        if identity is not None:
+            from .game_accounts import profile
+            from .launcher import game_uuid
+            try:
+                if not isinstance(identity,dict) or not isinstance(identity.get('name'),str):
+                    raise ValueError('Invalid peer identity')
+                player=profile({'name':identity['name'],'id':game_uuid(identity['name'],identity.get('uuid'))})
+            except (ValueError,TypeError,KeyError):
+                raise HTTPException(400,'游戏身份名称或 UUID 无效') from None
+            skin_uuid = identity.get('skin_uuid')
+            identity={'name':player['name'],'uuid':player['id']}
+            if skin_uuid is not None:
+                try:
+                    parsed_skin = uuid.UUID(skin_uuid)
+                    if parsed_skin.int == 0:
+                        raise ValueError('Nil UUID')
+                    identity['skin_uuid']=str(parsed_skin)
+                except (ValueError,TypeError,AttributeError):
+                    raise HTTPException(400,'LittleSkin 角色 UUID 无效') from None
+            for pair in self.pairs.values():
+                if pair.room!=room or pair.epoch!=r['epoch'] or not pair.identity:continue
+                if pair.player==actor and (pair.identity['name'], pair.identity['uuid'])!=(identity['name'], identity['uuid']):
+                    raise HTTPException(409,'当前会话不能变更游戏身份')
+                if pair.player!=actor and (pair.identity['name'].lower()==identity['name'].lower() or pair.identity['uuid']==identity['uuid']):
+                    raise HTTPException(409,'游戏名称或UUID已被当前会话其他成员使用')
         group=next((p for p in self.pairs.values() if p.room==room and p.epoch==r['epoch'] and p.host==r['host'] and p.player==actor and p.channel=='network'),None)
         if not group:
-            group=Pair(room,r['epoch'],r['host'],actor,channel='network',mode=mode);self.pairs[group.sid]=group
-        p=Pair(room,r['epoch'],r['host'],actor,mode=mode);self.pairs[p.sid]=p
+            group=Pair(room,r['epoch'],r['host'],actor,channel='network',mode=mode,identity=identity);self.pairs[group.sid]=group
+        p=Pair(room,r['epoch'],r['host'],actor,mode=mode,identity=identity);self.pairs[p.sid]=p
         return dict(self.info(p,'player'),network=self.info(group,'player'))
 
     @staticmethod
     def info(p,side):
         result=dict(sid=p.sid,room=p.room,epoch=p.epoch,host=p.host,player=p.player,resume=p.secrets[side],side=side,path='relay',channel=p.channel,mode=p.mode)
         if p.channel=='network':result.update(punch_key=p.punch_keys[side],shared=p.shared)
+        if p.identity:result['identity']=dict(p.identity,actor=p.player)
         return result
 
     def punch(self,sid,user):
@@ -84,12 +131,12 @@ class Relay:
         if not self.rendezvous:return {'available':False}
         for key in p.punch_keys.values():self.rendezvous.register(key)
         opposite='player' if side=='host' else 'host'
-        return {'available':True,'peer':self.rendezvous.endpoint(p.punch_keys[opposite]),'port':self.rendezvous.socket.getsockname()[1]}
+        return {'available':True,'peer':self.rendezvous.endpoint(p.punch_keys[opposite]),'peer_nat':self.rendezvous.profile(p.punch_keys[opposite]),'port':self.rendezvous.socket.getsockname()[1]}
 
     def pending(self,room,user):
         self.collect();r=self.room(room)
         if r['host']!=user:raise HTTPException(403,'需要当前Host身份')
-        return [self.info(p,'host') for p in self.pairs.values() if p.room==room and p.epoch==r['epoch'] and p.host==user]
+        return [self.info(p,'host') for p in self.pairs.values() if p.room==room and p.epoch==r['epoch'] and p.host==user and not p.revoked]
 
     async def websocket(self,ws:WebSocket):
         await ws.accept()
@@ -98,7 +145,7 @@ class Relay:
             hello=await asyncio.wait_for(ws.receive_json(),10)
             user=await asyncio.to_thread(self.authenticate,'Bearer '+hello.get('token',''))
             p=self.pairs.get(hello.get('sid'));side=hello.get('side')
-            if not p or side not in ('host','player'):raise ValueError('Invalid stream')
+            if not p or p.revoked or side not in ('host','player'):raise ValueError('Invalid stream')
             if self.authorize:await asyncio.to_thread(self.authorize,p.room,user)
             r=await asyncio.to_thread(self.room,p.room)
             if r['epoch']!=p.epoch or r['host']!=p.host or user['name']!=getattr(p,side) or not secrets.compare_digest(p.secrets[side],hello.get('resume','')):

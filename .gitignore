@@ -4,6 +4,7 @@ __pycache__/
 .local/
 build/
 dist/
+release/
 *.db
 *.db-wal
 *.db-shm
@@ -16,3 +17,6 @@ playerdata/build/
 assets/*.jar
 .env
 
+
+agent/build/
+/promo/1.4.0/*.png
